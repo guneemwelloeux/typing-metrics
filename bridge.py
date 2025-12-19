@@ -9,6 +9,14 @@ import asyncio
 import threading
 from collections import deque
 import sys
+import logging
+
+from rich.console import Console
+from rich.live import Live
+from rich.layout import Layout
+from rich.panel import Panel
+from rich.text import Text
+from rich.logging import RichHandler
 
 
 # MQTT Configuration
@@ -141,18 +149,44 @@ aggregator_10s = Aggregator(10)
 
 # Display refresh control
 DISPLAY_REFRESH_INTERVAL = 0.5  # Refresh every 500ms for instant updates
-display_initialized = False
-semaphore = asyncio.Semaphore(1)
+
+# Rich UI setup
+console = Console()
+layout = Layout()
+live_display = None  # Will be set in main_async
+
+# Log buffer for displaying logs in the UI
+log_buffer = []
+MAX_LOG_LINES = 50
+
+# Setup logging with Rich handler
+logger = logging.getLogger("bridge")
+logger.setLevel(logging.INFO)
+
+class LayoutLogHandler(logging.Handler):
+    """Custom logging handler that stores logs in a buffer for display."""
+    def __init__(self):
+        super().__init__()
+        self.setFormatter(logging.Formatter('%(asctime)s - %(levelname)s - %(message)s', datefmt='%H:%M:%S'))
+
+    def emit(self, record):
+        try:
+            msg = self.format(record)
+            log_buffer.append(msg)
+            # Keep only the last MAX_LOG_LINES
+            if len(log_buffer) > MAX_LOG_LINES:
+                log_buffer.pop(0)
+        except Exception:
+            pass  # Don't crash if logging fails
 
 def on_connect(client, userdata, flags, rc):
     """Callback when connected to MQTT broker"""
     if rc == 0:
-        print(f"✓ Connected to MQTT broker at {MQTT_BROKER}:{MQTT_PORT}")
+        logger.info(f"✓ Connected to MQTT broker at {MQTT_BROKER}:{MQTT_PORT}")
         # Subscribe (or re-subscribe) on connect/reconnect
         client.subscribe(MQTT_TOPIC)
-        print(f"✓ Subscribed to topic: {MQTT_TOPIC}")
+        logger.info(f"✓ Subscribed to topic: {MQTT_TOPIC}")
     else:
-        print(f"✗ Connection failed with code {rc}")
         error_messages = {
             1: "Incorrect protocol version",
             2: "Invalid client identifier",
@@ -160,7 +194,7 @@ def on_connect(client, userdata, flags, rc):
             4: "Bad username or password",
             5: "Not authorized"
         }
-        print(f"  Reason: {error_messages.get(rc, 'Unknown error')}")
+        logger.error(f"✗ Connection failed with code {rc}: {error_messages.get(rc, 'Unknown error')}")
 
 def on_disconnect(client, userdata, rc):
     """Callback when disconnected from MQTT broker"""
@@ -168,45 +202,56 @@ def on_disconnect(client, userdata, rc):
     connection_lost_count += 1
 
     if rc != 0:
-        print(f"⚠ Unexpected disconnection from MQTT broker (code: {rc})")
-        print(f"  Reconnection attempt #{connection_lost_count}")
-        print("  Paho MQTT will attempt to reconnect automatically...")
+        logger.warning(f"⚠ Unexpected disconnection from MQTT broker (code: {rc})")
+        logger.info(f"  Reconnection attempt #{connection_lost_count}")
+        logger.info("  Paho MQTT will attempt to reconnect automatically...")
     else:
-        print("✓ Cleanly disconnected from MQTT broker")
+        logger.info("✓ Cleanly disconnected from MQTT broker")
+
+def create_metrics_panel() -> Panel:
+    """Create the metrics panel with current aggregator values."""
+    global count
+
+    # Get current metrics (aggregators automatically clean up stale events)
+    metrics_60s = aggregator_60s.get_metrics()
+    metrics_10s = aggregator_10s.get_metrics()
+
+    # Build the metrics display
+    metrics_text = Text()
+    metrics_text.append("Words per Minute (5 events = 1 word)\n", style="bold")
+    metrics_text.append(f"Last 60s: {metrics_60s.wpm:6.2f} WPM ({metrics_60s.words:5.1f} words, {metrics_60s.events:3d} events)\n")
+    metrics_text.append(f"Last 10s: {metrics_10s.wpm:6.2f} WPM ({metrics_10s.words:5.1f} words, {metrics_10s.events:3d} events)\n")
+    metrics_text.append("\n")
+    metrics_text.append(f"Total Events: {count}", style="dim")
+
+    return Panel(metrics_text, title="Metrics", border_style="blue")
+
+def create_logs_panel() -> Panel:
+    """Create the logs panel with recent log entries."""
+    global log_buffer
+
+    if not log_buffer:
+        logs_text = Text("No logs yet...", style="dim")
+    else:
+        logs_text = Text("\n".join(log_buffer[-20:]))  # Show last 20 lines
+
+    return Panel(logs_text, title="Logs", border_style="green")
 
 async def update_display():
-    """Update the console display with current aggregator metrics."""
-    global display_initialized
+    """Update both the metrics and logs panels in the layout."""
+    global layout, live_display
+
+    if live_display is None:
+        return
 
     try:
-        if display_initialized:
-            # Clear previous display lines (move cursor up 3 lines)
-            sys.stdout.write('\033[3A')  # Move cursor up 3 lines
-
-        # Get current metrics (aggregators automatically clean up stale events)
-        metrics_60s = aggregator_60s.get_metrics()
-        metrics_10s = aggregator_10s.get_metrics()
-
-        # Print updated metrics (overwrite the 3 lines)
-        sys.stdout.write('\r\033[K')  # Clear current line
-        sys.stdout.write(f"┌─ Words per Minute (5 events = 1 word) ──────────────────────┐\n")
-        sys.stdout.write('\033[K')  # Clear line
-        sys.stdout.write(f"│ Last 60s: {metrics_60s.wpm:6.2f} WPM ({metrics_60s.words:5.1f} words, {metrics_60s.events:3d} events) │\n")
-        sys.stdout.write('\033[K')  # Clear line
-        sys.stdout.write(f"│ Last 10s: {metrics_10s.wpm:6.2f} WPM ({metrics_10s.words:5.1f} words, {metrics_10s.events:3d} events) │\n")
-        sys.stdout.write('\033[K')  # Clear line
-        sys.stdout.write(f"└──────────────────────────────────────────────────────────────┘")
-        sys.stdout.flush()
-
-        if not display_initialized:
-            display_initialized = True
+        # Update the metrics panel
+        layout["metrics"].update(create_metrics_panel())
+        # Update the logs panel
+        layout["logs"].update(create_logs_panel())
     except Exception as e:
-        # If display update fails, don't crash - just skip it
-        print(f"\n  ✗ Failed to update display: {e}. Continuing...")
-        pass
-
-# Global reference to the event loop for thread-safe updates
-event_loop = None
+        # If display update fails, log it but don't crash
+        logger.error(f"Failed to update display: {e}")
 
 def on_message(client, userdata, msg):
     """Callback when message received"""
@@ -229,18 +274,15 @@ def on_message(client, userdata, msg):
         write_api.write(bucket=INFLUX_BUCKET, record=point)
 
     except ApiException as e:
-        # Print error on a new line to avoid interfering with display
-        print(f"\n  ✗ InfluxDB API error: {e}")
-        print(f"    Status: {e.status}, Reason: {e.reason}")
+        logger.error(f"✗ InfluxDB API error: {e}")
+        logger.error(f"    Status: {e.status}, Reason: {e.reason}")
     except Exception as e:
-        # Print error on a new line to avoid interfering with display
-        print(f"\n  ✗ Failed to write to InfluxDB: {e}")
+        logger.error(f"✗ Failed to write to InfluxDB: {e}")
 
 async def display_refresh_task():
     """Async task to continuously refresh the display."""
     while True:
-        async with semaphore:
-            await update_display()
+        await update_display()
         await asyncio.sleep(DISPLAY_REFRESH_INTERVAL)
 
 def run_mqtt_client(mqtt_client):
@@ -248,28 +290,47 @@ def run_mqtt_client(mqtt_client):
     try:
         mqtt_client.loop_forever(retry_first_connection=True)
     except Exception as e:
-        print(f"\n✗ MQTT client error: {e}")
+        logger.error(f"✗ MQTT client error: {e}")
 
 async def main_async():
     """Async main function to run the bridge."""
-    global event_loop
+    global layout, live_display
 
-    event_loop = asyncio.get_running_loop()
+    # Create layout with metrics panel (top) and logging area (bottom)
+    layout.split_column(
+        Layout(name="metrics", size=6),  # Fixed size for metrics
+        Layout(name="logs")                # Remaining space for logs
+    )
 
-    print("=" * 60)
-    print("TYPEWRITER MQTT → InfluxDB BRIDGE")
-    print("=" * 60)
-    print(f"MQTT Broker: {MQTT_BROKER}:{MQTT_PORT}")
-    print(f"MQTT Topic: {MQTT_TOPIC}")
-    print(f"InfluxDB: {INFLUX_URL}")
-    print(f"Bucket: {INFLUX_BUCKET}")
-    print("=" * 60)
+    # Initialize metrics panel
+    layout["metrics"].update(create_metrics_panel())
 
-    # Initialize display area
-    print("\n┌─ Words per Minute (5 events = 1 word) ──────────────────────┐")
-    print("│ Last 60s:   0.00 WPM (  0.0 words,   0 events) │")
-    print("│ Last 10s:   0.00 WPM (  0.0 words,   0 events) │")
-    print("└──────────────────────────────────────────────────────────────┘")
+    # Initialize logs panel with empty content
+    layout["logs"].update(create_logs_panel())
+
+    # Setup custom logging handler that stores logs in buffer
+    layout_handler = LayoutLogHandler()
+    logger.addHandler(layout_handler)
+
+    # Also add RichHandler for formatted output to console (for debugging)
+    rich_handler = RichHandler(
+        console=console,
+        show_time=True,
+        show_path=False,
+        markup=True,
+        rich_tracebacks=True
+    )
+    logger.addHandler(rich_handler)
+
+    # Log startup information
+    logger.info("=" * 60)
+    logger.info("TYPEWRITER MQTT → InfluxDB BRIDGE")
+    logger.info("=" * 60)
+    logger.info(f"MQTT Broker: {MQTT_BROKER}:{MQTT_PORT}")
+    logger.info(f"MQTT Topic: {MQTT_TOPIC}")
+    logger.info(f"InfluxDB: {INFLUX_URL}")
+    logger.info(f"Bucket: {INFLUX_BUCKET}")
+    logger.info("=" * 60)
 
     # Create MQTT client
     mqtt_client = mqtt.Client(client_id="bridge")
@@ -284,7 +345,7 @@ async def main_async():
     # Enable automatic reconnection
     mqtt_client.reconnect_delay_set(min_delay=1, max_delay=120)
 
-    print("Connecting to MQTT broker...")
+    logger.info("Connecting to MQTT broker...")
 
     try:
         mqtt_client.connect(MQTT_BROKER, MQTT_PORT, keepalive=MQTT_KEEPALIVE)
@@ -296,25 +357,30 @@ async def main_async():
         mqtt_thread = threading.Thread(target=run_mqtt_client, args=(mqtt_client,), daemon=True)
         mqtt_thread.start()
 
-        # Start the network loop (with automatic reconnection)
-        print("Starting MQTT loop (automatic reconnection enabled)...\n")
+        logger.info("Starting MQTT loop (automatic reconnection enabled)...")
 
-        # Keep the async event loop running
-        try:
-            await asyncio.Event().wait()  # Wait indefinitely
-        except KeyboardInterrupt:
-            raise
+        # Use Live display context for the entire layout
+        # Note: Rich's Live display will handle the metrics panel updates
+        # Logs will appear in the terminal below the Live display area
+        with Live(layout, refresh_per_second=2, screen=False) as live:
+            live_display = live
+            # Keep the async event loop running
+            try:
+                await asyncio.Event().wait()  # Wait indefinitely
+            except KeyboardInterrupt:
+                raise
 
     except KeyboardInterrupt:
-        print("\n\n⚠ Interrupted by user")
-        print("Disconnecting...")
+        logger.info("\n⚠ Interrupted by user")
+        logger.info("Disconnecting...")
         mqtt_client.disconnect()
         influx_client.close()
-        print(f"\n✓ Bridge stopped. Total messages processed: {count}")
-        display_task.cancel()
+        logger.info(f"✓ Bridge stopped. Total messages processed: {count}")
+        if 'display_task' in locals():
+            display_task.cancel()
 
     except Exception as e:
-        print(f"\n✗ Fatal error: {e}")
+        logger.error(f"✗ Fatal error: {e}")
         mqtt_client.disconnect()
         influx_client.close()
 

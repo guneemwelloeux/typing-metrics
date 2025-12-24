@@ -1,0 +1,89 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Typewriter Metrics Dashboard</title>
+    <link rel="stylesheet" href="styles.css">
+</head>
+<body>
+    <div class="container">
+        <header>
+            <h1>Typewriter Metrics Dashboard</h1>
+            <div class="connection-status" id="connectionStatus">
+                <span class="status-indicator" id="statusIndicator"></span>
+                <span id="statusText">Connecting...</span>
+            </div>
+        </header>
+
+        <main>
+            <div class="metrics-grid">
+                <div class="metric-card">
+                    <h2>Last 60 Seconds</h2>
+                    <div class="metric-value" id="wpm60">0.00</div>
+                    <div class="metric-label">WPM</div>
+                    <div class="metric-details">
+                        <span id="words60">0.0</span> words · <span id="events60">0</span> events
+                    </div>
+                </div>
+
+                <div class="metric-card">
+                    <h2>Last 10 Seconds</h2>
+                    <div class="metric-value" id="wpm10">0.00</div>
+                    <div class="metric-label">WPM</div>
+                    <div class="metric-details">
+                        <span id="words10">0.0</span> words · <span id="events10">0</span> events
+                    </div>
+                </div>
+
+                <div class="metric-card">
+                    <h2>Total Events</h2>
+                    <div class="metric-value" id="totalEvents">0</div>
+                    <div class="metric-label">Events</div>
+                </div>
+            </div>
+
+            <div class="info-box">
+                <p><strong>Note:</strong> 5 events = 1 word</p>
+            </div>
+
+            <div class="logs-section">
+                <h3>Connection Logs</h3>
+                <div class="logs-container" id="logsContainer">
+                    <div class="log-entry">Initializing...</div>
+                </div>
+            </div>
+        </main>
+    </div>
+
+    <!-- MQTT.js library -->
+    <script src="https://unpkg.com/mqtt@5/dist/mqtt.min.js"></script>
+
+    <!-- TypeScript compilation via Babel Standalone -->
+    <script src="https://unpkg.com/@babel/standalone@7.23.6/babel.min.js"></script>
+    <script type="module">
+        async function loadApp() {
+            const response = await fetch('app.ts');
+            const tsCode = await response.text();
+
+            // Compile TypeScript using Babel
+            const compiled = Babel.transform(tsCode, {
+                filename: 'app.ts',
+                presets: ['typescript', 'env'],
+                plugins: [],
+            }).code;
+
+            const script = document.createElement('script');
+            script.type = 'module';
+            script.textContent = compiled;
+            document.body.appendChild(script);
+        }
+
+        loadApp().catch(err => {
+            console.error('Failed to load app:', err);
+            document.getElementById('logsContainer').innerHTML =
+                '<div class="log-entry error">Failed to load application: ' + err.message + '</div>';
+        });
+    </script>
+</body>
+</html>
